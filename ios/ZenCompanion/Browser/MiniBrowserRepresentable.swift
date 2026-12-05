@@ -64,11 +64,13 @@ struct MiniBrowserRepresentable: UIViewRepresentable {
     /// The strips' colour, read from the page's sides; WebKit's own page
     /// background until the page has answered.
     var sideColor: UIColor?
+    var onCoverDisplayChange: (Bool) -> Void = { _ in }
     var onEdgeSwipe: () -> Void = {}
     var onLeftEdgeSwipe: () -> Void = {}
 
     func makeUIView(context: Context) -> PageHostView {
         let host = PageHostView()
+        host.onCoverDisplayChange = onCoverDisplayChange
         let edge = UIScreenEdgePanGestureRecognizer(
             target: context.coordinator,
             action: #selector(EdgeSwipeCoordinator.swiped(_:))
@@ -338,6 +340,29 @@ final class PageHostView: UIView {
         setNeedsLayout()
     }
 
+    var onCoverDisplayChange: (Bool) -> Void = { _ in }
+    private var wasOnCover: Bool?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateCoverDisplay()
+    }
+
+    private func updateCoverDisplay() {
+        guard let screen = window?.windowScene?.screen else { return }
+        // Use this window's native panel, independent of orientation, Display Zoom,
+        // or the safe area changing in response to hiding the system status bar.
+        let size = screen.nativeBounds.size
+        let cover = traitCollection.userInterfaceIdiom == .phone
+            && min(size.width, size.height) == 1398 && max(size.width, size.height) == 2034
+        guard cover != wasOnCover else { return }
+        wasOnCover = cover
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window != nil, self.wasOnCover == cover else { return }
+            self.onCoverDisplayChange(cover)
+        }
+    }
+
     override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
         if reachesSides { setNeedsLayout() }
@@ -345,6 +370,7 @@ final class PageHostView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        updateCoverDisplay()
         let sides = reachesSides ? (window?.safeAreaInsets ?? .zero) : .zero
         let widens = behindIsland ? sides : .zero
         if let current, !Self.isInPageFullscreen(current) {

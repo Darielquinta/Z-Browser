@@ -25,7 +25,7 @@ struct MiniBrowserView: View {
     var onOpenSettings: () -> Void = {}
 
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var onCoverDisplay = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var privateTabs = PrivateTabsSettings.shared
@@ -635,9 +635,9 @@ struct MiniBrowserView: View {
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { privateCoverFade = 0 }
             }
-            // A video in fullscreen reaches every edge: sideways, the safe
-            // areas left and right were black bars beside the picture.
-            .ignoresSafeArea(edges: model.videoFullscreen ? .all : .bottom)
+            // The Duo cover keeps the status bar beside the page. With it hidden,
+            // give the webpage and its bottom controls the full cover width.
+            .ignoresSafeArea(.container, edges: model.videoFullscreen ? .all : (onCoverDisplay ? [.horizontal, .bottom] : .bottom))
             .ignoresSafeArea(.keyboard)
             .presentationBackground(pages.active == nil ? Palette.background(scheme) : barBackground)
             .modifier(BrowserDialogPresenter(model: model))
@@ -715,7 +715,7 @@ struct MiniBrowserView: View {
             .animation(.spring(response: 0.38, dampingFraction: 0.86), value: model.pinNotice != nil)
             .animation(.spring(response: 0.38, dampingFraction: 0.86), value: downloads.hasCapsuleTasks)
             .animation(barMotion, value: fullscreen)
-            .statusBarHidden(fullscreenShown)
+            .statusBarHidden(fullscreenShown || onCoverDisplay)
             .persistentSystemOverlays(fullscreenShown ? .hidden : .automatic)
             .animation(.easeInOut(duration: 0.25), value: model.themeColor)
             .navigationBarTitleDisplayMode(.inline)
@@ -932,11 +932,6 @@ struct MiniBrowserView: View {
     }
 
     private var webPane: some View {
-        // The folded Duo reserves a side inset even when held upright.
-        // Extend just the live page. Controls and tab transition geometry stay in the safe area.
-        let fillsCover = PageGridGeometry.isPhone && horizontalSizeClass == .compact
-            && screenSize.height > screenSize.width && !showOverview && !pageFloats
-            && !peeking && !revealingNewPage && !model.videoFullscreen
         let neighbours = peeking ? pages.neighbours : (previous: nil, next: nil)
         return MiniBrowserRepresentable(
             model: model,
@@ -956,14 +951,14 @@ struct MiniBrowserView: View {
             // Dynamic Island, or (Settings › Appearance) clear of it, with
             // the strips beside it in the page's own background, as in
             // Safari. Not while it flies to a card, which is the page alone.
-            reachesSides: sideways && !pageFloats && !showOverview && !revealingNewPage && !model.videoFullscreen,
+            reachesSides: !onCoverDisplay && sideways && !pageFloats && !showOverview && !revealingNewPage && !model.videoFullscreen,
             behindIsland: pageBehindIsland,
             sideColor: model.sideColor,
+            onCoverDisplayChange: { onCoverDisplay = $0 },
             onEdgeSwipe: { if fullscreenShown { exitButtonReveals += 1 } },
             onLeftEdgeSwipe: { if fullscreenShown { recordButtonReveals += 1 } }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea(.container, edges: fillsCover ? .horizontal : [])
     }
 
     /// Height the page has to keep clear at the bottom. Exactly the floating
