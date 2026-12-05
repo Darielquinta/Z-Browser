@@ -25,6 +25,7 @@ struct MiniBrowserView: View {
     var onOpenSettings: () -> Void = {}
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var privateTabs = PrivateTabsSettings.shared
@@ -931,13 +932,18 @@ struct MiniBrowserView: View {
     }
 
     private var webPane: some View {
-        let neighbours = pages.neighbours
+        // The folded Duo reserves a side inset even when held upright.
+        // Extend just the live page. Controls and tab transition geometry stay in the safe area.
+        let fillsCover = PageGridGeometry.isPhone && horizontalSizeClass == .compact
+            && screenSize.height > screenSize.width && !showOverview && !pageFloats
+            && !peeking && !revealingNewPage && !model.videoFullscreen
+        let neighbours = peeking ? pages.neighbours : (previous: nil, next: nil)
         return MiniBrowserRepresentable(
             model: model,
             bottomClearance: pageBottomClearance,
             pullToRefreshAllowed: pullToRefreshAllowed,
-            previous: peeking ? neighbours.previous.map(peek) : nil,
-            next: peeking ? neighbours.next.map(peek) : nil,
+            previous: neighbours.previous.map(peek),
+            next: neighbours.next.map(peek),
             slidingColor: peeking || pageFloats ? UIColor(sheetBackground) : nil,
             topOverflow: pageFrame.minY,
             currentTopOverflow: pageStrip,
@@ -957,6 +963,7 @@ struct MiniBrowserView: View {
             onLeftEdgeSwipe: { if fullscreenShown { recordButtonReveals += 1 } }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.container, edges: fillsCover ? .horizontal : [])
     }
 
     /// Height the page has to keep clear at the bottom. Exactly the floating

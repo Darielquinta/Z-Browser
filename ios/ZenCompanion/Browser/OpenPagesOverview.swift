@@ -304,6 +304,7 @@ extension PageGridGeometry {
 @Observable
 final class GridScrollPosition {
     var offset: CGFloat = 0
+    @ObservationIgnored var maxScroll: CGFloat = 0
     /// An iPhone Duo's vertical fold across the grid (iOS 27.1+), from the
     /// overview's own frame; nil without one. Shared like the scroll, so the
     /// page lands on its card where the grid really puts it.
@@ -548,22 +549,26 @@ struct OpenPagesOverview: View {
     private enum DragAxis { case vertical, sideways, ignored }
 
     private var visiblePages: [OpenPage] {
-        pages.pages.filter { $0.id != excludedCardID }
+        guard let excludedCardID else { return pages.pages }
+        return pages.pages.filter { $0.id != excludedCardID }
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let grid = geometry(for: proxy.size)
+        // Read the section once, outside the geometry content that tracks scrolling.
+        let section = pages.pages
+        let cards = excludedCardID.map { id in section.filter { $0.id != id } } ?? section
+        return GeometryReader { proxy in
+            let grid = geometry(for: proxy.size, count: cards.count)
             ZStack {
                 backdrop
                     .ignoresSafeArea()
 
-                if pages.pages.isEmpty {
+                if section.isEmpty {
                     emptyState
                         .padding(.bottom, bottomClearance)
                         .opacity(Double(reveal))
                 } else {
-                    cards(grid)
+                    self.cards(grid, from: cards)
                 }
 
                 if essentialsShown {
@@ -597,13 +602,16 @@ struct OpenPagesOverview: View {
                 )
             )
             .simultaneousGesture(gridGesture(grid))
+            .onChange(of: grid.maxScroll, initial: true) { _, limit in
+                position.maxScroll = limit
+            }
             .onChange(of: proxy.size) { _, _ in
                 // Opening or closing an iPhone Duo, or Split View, changes the
                 // grid's height: the scroll stays inside it.
                 let clamped = grid.clamped(scroll)
                 if clamped != scroll { scroll = clamped }
             }
-            .onChange(of: pages.pages.map(\.id)) { _, _ in
+            .onChange(of: cards.count) { _, _ in
                 // A page can go without passing through `close`: a popup
                 // that closes itself, a page that expires. The grid must not
                 // stay scrolled past its new end.
@@ -632,10 +640,10 @@ struct OpenPagesOverview: View {
         }
     }
 
-    private func geometry(for size: CGSize) -> PageGridGeometry {
+    private func geometry(for size: CGSize, count: Int) -> PageGridGeometry {
         .overview(
             screen: size,
-            count: visiblePages.count,
+            count: count,
             topInset: topInset,
             bottomClearance: bottomClearance,
             essentialsShown: essentialsShown,
@@ -649,13 +657,23 @@ struct OpenPagesOverview: View {
     /// the scroll. While it scrolls only that slide changes from frame to
     /// frame: the cards themselves (with their menus, drag and drop) are
     /// built again only when a row comes near the screen or leaves it.
-    private func cards(_ grid: PageGridGeometry) -> some View {
+    private func cards(_ grid: PageGridGeometry, from cards: [OpenPage]) -> some View {
         let position = position
+        let nearRows = grid.nearRows(scroll: scroll)
+        let start = min(cards.count, nearRows.lowerBound * grid.columns)
+        let end = min(cards.count, (nearRows.upperBound + 1) * grid.columns)
+        let nearby = start..<end
+        var entries = nearby.map { (offset: $0, element: cards[$0]) }
+        // Keep the expanding card even when its row has scrolled out of sight.
+        if let expandingCardID, !entries.contains(where: { $0.element.id == expandingCardID }),
+           let index = cards.firstIndex(where: { $0.id == expandingCardID }) {
+            entries.append((index, cards[index]))
+        }
         return GridCards(
             pages: pages,
-            cards: visiblePages,
+            entries: entries,
             grid: grid,
-            nearRows: grid.nearRows(scroll: scroll),
+            nearRows: nearRows,
             activeID: pages.activeID,
             hiddenCardID: hiddenCardID,
             expandingCardID: expandingCardID,
@@ -811,18 +829,12 @@ struct OpenPagesOverview: View {
         ) -> Void
     ) {
         let position = position
-        let pages = pages
-        let excluded = excludedCardID
+        position.maxScroll = grid.maxScroll
         start(
             driver,
             { position.offset },
             { position.offset = $0 },
-            {
-                // The same grid with today's count: sideways it keeps its
-                // three columns, or the grid stopped short of its last row.
-                let now = grid.with(count: pages.pages.filter { $0.id != excluded }.count)
-                return 0...now.maxScroll
-            }
+            { 0...position.maxScroll }
         )
     }
 
@@ -1005,7 +1017,7 @@ struct OpenPagesOverview: View {
 /// left out of that: they act on the same pages and state every time.
 private struct GridCards<Menu: View>: View, Equatable {
     let pages: OpenPagesStore
-    let cards: [OpenPage]
+    let entries: [(offset: Int, element: OpenPage)]
     let grid: PageGridGeometry
     let nearRows: ClosedRange<Int>
     let activeID: String?
@@ -1027,7 +1039,7 @@ private struct GridCards<Menu: View>: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool {
         MainActor.assumeIsolated {
             a.pages === b.pages
-                && a.cards.map(\.id) == b.cards.map(\.id)
+                && a.entries.elementsEqual(b.entries, by: { $0.offset == $1.offset && $0.element === $1.element })
                 && a.grid == b.grid
                 && a.nearRows == b.nearRows
                 && a.activeID == b.activeID
@@ -1044,14 +1056,8 @@ private struct GridCards<Menu: View>: View, Equatable {
 
     var body: some View {
         ZStack {
-            ForEach(Array(cards.enumerated()), id: \.element.id) { index, page in
-                let isExpanding = page.id == expandingCardID
-                let isNear = nearRows.contains(index / grid.columns)
-                // Only what is on screen, or a row away, is drawn at all: with
-                // dozens of tabs the grid still draws a handful of cards.
-                if isExpanding || isNear {
-                    card(page, index: index, isExpanding: isExpanding, isNear: isNear)
-                }
+            ForEach(entries, id: \.element.id) { index, page in
+                card(page, index: index, isExpanding: page.id == expandingCardID, isNear: nearRows.contains(index / grid.columns))
             }
         }
     }

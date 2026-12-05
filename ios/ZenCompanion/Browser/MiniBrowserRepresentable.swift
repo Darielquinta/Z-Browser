@@ -139,7 +139,6 @@ struct MiniBrowserRepresentable: UIViewRepresentable {
         if webView.allowsBackForwardNavigationGestures == fullscreen {
             webView.allowsBackForwardNavigationGestures = !fullscreen
         }
-        model.applyWebpagePreferences()
         model.applyPageZoom()
     }
 
