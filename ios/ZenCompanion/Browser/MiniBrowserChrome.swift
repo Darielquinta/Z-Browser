@@ -251,8 +251,21 @@ struct MiniBrowserChrome<NavBar: View>: View {
     // MARK: - Suggestions
 
     /// Rank one sits just above the field. Late engine answers grow upwards.
+    private var addressRows: [AddressSuggestion] {
+        var rows = model.suggestionRows
+        // Go accepts an inline completion. Keep a direct search for the
+        // typed words available even if the engine never returns a match.
+        let query = model.addressText
+        if model.addressCompletion != nil, BrowserInput.typedURL(query) == nil {
+            rows.removeAll { $0.visit == nil && $0.text.lowercased() == query.lowercased() }
+            rows.insert(.phrase(query), at: model.historySuggestions.count)
+            return Array(rows.prefix(8))
+        }
+        return rows
+    }
+
     private var suggestionList: some View {
-        let rows = model.suggestionRows
+        let rows = addressRows
         let content = VStack(spacing: 0) {
             ForEach(rows.reversed()) { row in
                 Button {
@@ -273,14 +286,9 @@ struct MiniBrowserChrome<NavBar: View>: View {
 
         return ViewThatFits(in: .vertical) {
             content.fixedSize(horizontal: false, vertical: true)
-            ScrollViewReader { proxy in
-                ScrollView { content }
-                    .defaultScrollAnchor(.bottom)
-                    .scrollDismissesKeyboard(.never)
-                    .onChange(of: model.addressText) { _, _ in
-                        if let best = rows.first { proxy.scrollTo(best.id, anchor: .bottom) }
-                    }
-            }
+            ScrollView { content }
+                .defaultScrollAnchor(.bottom)
+                .scrollDismissesKeyboard(.never)
         }
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
@@ -1913,6 +1921,7 @@ struct MiniBrowserTopBar: View {
         HStack(spacing: 0) {
             NativeAddressField(
                 text: model.addressText,
+                completion: model.addressCompletion,
                 onEdit: model.editAddress,
                 placeholder: String(localized: "browser.search_placeholder"),
                 ink: UIColor(ink),
@@ -2064,7 +2073,7 @@ private struct ActiveDownloadCount: View {
     }
 }
 
-/// Quick access to pinned sites and the newest saved links. Only the
+/// Quick access to the newest Raindrop bookmarks. Only the
 /// favicon is visible. VoiceOver can read the destination of each button.
 private struct AddressBookmarks: View {
     let open: (URL) -> Void
@@ -2072,8 +2081,8 @@ private struct AddressBookmarks: View {
 
     private var links: [URL] {
         var seen = Set<URL>()
-        let pinned = BrowserEssentials.shared.items.map(\.url)
-        return (pinned + raindrop.recentLinks).filter { BrowserInput.isWebAddress($0) && seen.insert($0).inserted }
+        guard raindrop.isConnected else { return [] }
+        return raindrop.recentLinks.filter { BrowserInput.isWebAddress($0) && seen.insert($0).inserted }
     }
 
     var body: some View {

@@ -590,7 +590,10 @@ final class MiniBrowserModelTests: XCTestCase {
 
         model.addressText = "news"
         model.refreshSuggestions(isEditing: true)
-        XCTAssertEqual(model.suggestionRows.map(\.id), ["history:https://news.ycombinator.com"])
+        await model.waitForHistorySuggestions()
+        // The zero-delay fake engine and the local lookup can finish in either order.
+        XCTAssertEqual(model.suggestionRows.filter { $0.visit != nil }.map(\.id),
+                       ["history:https://news.ycombinator.com"])
 
         await model.waitForSuggestions()
         XCTAssertEqual(

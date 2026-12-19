@@ -9,7 +9,8 @@ import UIKit
 /// Re-drawing any of that in SwiftUI only approximates it.
 struct NativeAddressField: UIViewRepresentable {
     var text: String
-    var onEdit: (String) -> AddressCompletion?
+    var completion: AddressCompletion?
+    var onEdit: (String) -> Void
     var placeholder: String
     var ink: UIColor
     var caret: UIColor
@@ -24,7 +25,8 @@ struct NativeAddressField: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UITextField {
-        let field = UITextField()
+        let field = AddressTextField()
+        field.addSubview(field.preview)
         field.delegate = context.coordinator
         field.borderStyle = .none
         field.backgroundColor = .clear
@@ -42,6 +44,8 @@ struct NativeAddressField: UIViewRepresentable {
         field.smartQuotesType = .no
         field.font = .preferredFont(forTextStyle: .body)
         field.adjustsFontForContentSizeCategory = true
+        field.adjustsFontSizeToFitWidth = true
+        field.minimumFontSize = 14
         field.textAlignment = .natural
         field.layoutMargins = .zero
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -57,10 +61,12 @@ struct NativeAddressField: UIViewRepresentable {
 
     func updateUIView(_ field: UITextField, context: Context) {
         context.coordinator.parent = self
+        guard !context.coordinator.submitting else { return }
         apply(to: field)
         // Never fight the field's own text: writing while the user types would
         // move the caret to the end on every keystroke.
         context.coordinator.syncText(in: field)
+        context.coordinator.updatePreview(in: field)
         if isFocused, !field.isFirstResponder {
             field.becomeFirstResponder()
         } else if !isFocused, field.isFirstResponder {
@@ -84,58 +90,139 @@ struct NativeAddressField: UIViewRepresentable {
             self.parent = parent
         }
 
-        private var completion: AddressCompletion?
-        private var typedPrefix = ""
+        private(set) var submitting = false
+        private var edited = false
         private var insertingAtEnd = false
+        private var previewPrefix: String?
 
         func syncText(in field: UITextField) {
-            guard field.markedTextRange == nil else { return }
-            if let completion, parent.text == typedPrefix, field.text == completion.text { return }
-            completion = nil
-            if field.text != parent.text { field.text = parent.text }
+            guard field.markedTextRange == nil, field.text != parent.text else { return }
+            // A chosen suggestion or a navigation can update the model while
+            // the editor is closing. Only an explicit Clear edits a live field.
+            guard !field.isFirstResponder || (parent.isFocused && parent.text.isEmpty) else { return }
+            previewPrefix = nil
+            field.text = parent.text
         }
 
         func textField(_ field: UITextField, shouldChangeCharactersIn range: NSRange,
                        replacementString string: String) -> Bool {
             insertingAtEnd = !string.isEmpty && NSMaxRange(range) == (field.text ?? "").utf16.count
-            return true
+            return !submitting
         }
 
         @objc func editingChanged(_ field: UITextField) {
-            let mayComplete = insertingAtEnd
+            guard !submitting else { return }
+            edited = true
+            let typed = field.text ?? ""
+            previewPrefix = insertingAtEnd && field.markedTextRange == nil ? typed : nil
             insertingAtEnd = false
-            completion = nil
-            typedPrefix = field.text ?? ""
-            let match = parent.onEdit(typedPrefix)
-            guard mayComplete, field.markedTextRange == nil, let match else { return }
-            completion = match
-            field.text = match.text
-            if let start = field.position(from: field.beginningOfDocument, offset: typedPrefix.utf16.count) {
-                field.selectedTextRange = field.textRange(from: start, to: field.endOfDocument)
+            (field as? AddressTextField)?.hidePreview()
+            parent.onEdit(typed)
+        }
+
+        func updatePreview(in field: UITextField) {
+            guard let field = field as? AddressTextField else { return }
+            guard let prefix = previewPrefix, parent.isFocused, parent.text == prefix,
+                  field.text == prefix, field.markedTextRange == nil, field.cursorAtEnd,
+                  let match = parent.completion, match.text.hasPrefix(prefix) else {
+                field.hidePreview()
+                return
             }
+            field.showPreview(match, after: prefix, color: parent.ink.withAlphaComponent(0.55))
+        }
+
+        func textFieldDidChangeSelection(_ textField: UITextField) {
+            guard let field = textField as? AddressTextField, !field.cursorAtEnd else { return }
+            previewPrefix = nil
+            field.hidePreview()
         }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {
+            edited = false
             parent.onFocusChange(true)
-            // Safari hands the whole address over, ready to be replaced. Do it
-            // once the field is first responder and laid out: selecting inline
-            // leaves the highlight drawn against the previous layout.
-            DispatchQueue.main.async {
-                guard textField.isFirstResponder else { return }
+            // Only select the original URL, never a user's first keystroke.
+            DispatchQueue.main.async { [weak self, weak textField] in
+                guard let self, let textField, textField.isFirstResponder, !self.edited,
+                      !self.submitting, textField.hasText, textField.markedTextRange == nil else { return }
                 textField.selectedTextRange = textField.textRange(
-                    from: textField.beginningOfDocument,
-                    to: textField.endOfDocument
+                    from: textField.beginningOfDocument, to: textField.endOfDocument
                 )
             }
         }
 
         func textFieldDidEndEditing(_ textField: UITextField) {
+            previewPrefix = nil
+            (textField as? AddressTextField)?.hidePreview()
             parent.onFocusChange(false)
         }
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-            parent.onSubmit(completion?.text == textField.text ? completion?.visit : nil)
+            guard !submitting, textField.markedTextRange == nil else { return false }
+            submitting = true
+            let visit = (textField as? AddressTextField)?.visibleVisit
+            let submit = parent.onSubmit
+            // Let the keyboard finish processing Return before changing
+            // first responder, removing the editor or asking WebKit to load.
+            DispatchQueue.main.async {
+                textField.resignFirstResponder()
+                submit(visit)
+                self.submitting = false
+            }
             return false
         }
+    }
+}
+
+/// The preview is a separate, non-interactive label. It has no effect on
+/// UITextField's content width, selection, undo history or horizontal scroll.
+final class AddressTextField: UITextField {
+    let preview: UILabel = {
+        let label = UILabel()
+        label.isUserInteractionEnabled = false
+        label.isAccessibilityElement = false
+        label.lineBreakMode = .byTruncatingTail
+        label.textAlignment = .left
+        label.isHidden = true
+        return label
+    }()
+    private var match: AddressCompletion?
+    private var prefix = ""
+
+    var cursorAtEnd: Bool {
+        guard let range = selectedTextRange, range.isEmpty else { return false }
+        return compare(range.end, to: endOfDocument) == .orderedSame
+    }
+
+    var visibleVisit: BrowserVisit? {
+        guard !preview.isHidden, text == prefix, cursorAtEnd else { return nil }
+        return match?.visit
+    }
+
+    func hidePreview() {
+        match = nil
+        preview.isHidden = true
+    }
+
+    func showPreview(_ completion: AddressCompletion, after typed: String, color: UIColor) {
+        prefix = typed
+        match = completion
+        preview.text = String(completion.text.dropFirst(typed.count))
+        preview.textColor = color
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard match != nil, let font, text == prefix else {
+            preview.isHidden = true
+            return
+        }
+        let rect = editingRect(forBounds: bounds)
+        let x = rect.minX + ceil((prefix as NSString).size(withAttributes: [.font: font]).width) + 2
+        let room = rect.maxX - x
+        preview.isHidden = room < font.pointSize * 1.5
+        guard !preview.isHidden else { return }
+        preview.font = font
+        preview.frame = CGRect(x: x, y: rect.minY, width: room, height: rect.height)
     }
 }

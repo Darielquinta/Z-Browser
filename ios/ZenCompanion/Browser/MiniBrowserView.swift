@@ -217,6 +217,11 @@ struct MiniBrowserView: View {
         fullscreen && !showOverview && pages.active != nil
     }
 
+    // Keep the Duo's status indicators even when browsing with the toolbar hidden.
+    private var hideSystemOverlays: Bool {
+        fullscreenShown && (!onCoverDisplay || model.videoFullscreen)
+    }
+
     private var privateChrome: Bool { model.isPrivate && !overviewControls }
 
     private var barMotion: Animation {
@@ -635,15 +640,8 @@ struct MiniBrowserView: View {
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { privateCoverFade = 0 }
             }
-            // The Duo cover keeps the status bar beside the page. With it hidden,
-            // give the webpage and its bottom controls the full cover width.
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if onCoverDisplay && !fullscreenShown {
-                    CoverClock()
-                        .foregroundStyle(Palette.ink(barScheme))
-                        .background(barBackground)
-                }
-            }
+            // Let the native time and battery float over the cover page.
+            // Only the system indicators need the horizontal safe area.
             .ignoresSafeArea(.container, edges: model.videoFullscreen ? .all : (onCoverDisplay ? [.horizontal, .bottom] : .bottom))
             .ignoresSafeArea(.keyboard)
             .presentationBackground(pages.active == nil ? Palette.background(scheme) : barBackground)
@@ -722,8 +720,8 @@ struct MiniBrowserView: View {
             .animation(.spring(response: 0.38, dampingFraction: 0.86), value: model.pinNotice != nil)
             .animation(.spring(response: 0.38, dampingFraction: 0.86), value: downloads.hasCapsuleTasks)
             .animation(barMotion, value: fullscreen)
-            .statusBarHidden(fullscreenShown || onCoverDisplay)
-            .persistentSystemOverlays(fullscreenShown ? .hidden : .automatic)
+            .statusBarHidden(hideSystemOverlays)
+            .persistentSystemOverlays(hideSystemOverlays ? .hidden : .automatic)
             .animation(.easeInOut(duration: 0.25), value: model.themeColor)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
@@ -2353,18 +2351,5 @@ private struct NewPageFlightFrame: ViewModifier, Animatable {
             .frame(width: max(0, rect.width), height: max(0, rect.height))
             .clipShape(RoundedRectangle(cornerRadius: max(0, corner), style: .continuous))
             .position(x: rect.midX, y: rect.midY)
-    }
-}
-
-/// Keep the clock visible when the bottom controls tuck away. Only the
-/// time label needs updating each minute, independent of the live page.
-private struct CoverClock: View {
-    var body: some View {
-        TimelineView(.everyMinute) { tick in
-            Text(tick.date, style: .time)
-                .font(.system(size: 14, weight: .semibold))
-                .monospacedDigit()
-                .frame(maxWidth: .infinity, minHeight: 24)
-        }
     }
 }

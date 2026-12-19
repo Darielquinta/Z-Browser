@@ -4,7 +4,7 @@ import UIKit
 
 /// One address the reader has been to. A second visit updates the entry, so
 /// the list holds each page once, at the time it was last open.
-struct BrowserVisit: Codable, Equatable, Identifiable {
+struct BrowserVisit: Codable, Equatable, Identifiable, Sendable {
     let url: String
     var title: String
     var lastVisited: Date
@@ -26,7 +26,7 @@ struct BrowserVisit: Codable, Equatable, Identifiable {
     }
 }
 
-/// The field selects only the proposed suffix. Go opens the stored URL,
+/// Only the proposed suffix is previewed. Go opens the stored URL,
 /// including its original scheme, path, trailing slash and query.
 struct AddressCompletion: Equatable {
     let visit: BrowserVisit
@@ -117,9 +117,11 @@ final class BrowserHistoryStore {
     /// file loses the logins too.
     nonisolated static func cleanedHistory(_ visits: [BrowserVisit]) -> [BrowserVisit]? {
         var cleaned: [BrowserVisit] = []
+        var positions: [String: Int] = [:]
         for visit in visits {
             guard let address = address(of: URL(string: visit.url)) else { continue }
-            guard let at = cleaned.firstIndex(where: { $0.url == address }) else {
+            guard let at = positions[address] else {
+                positions[address] = cleaned.count
                 cleaned.append(
                     BrowserVisit(url: address, title: visit.title, lastVisited: visit.lastVisited, visits: visit.visits)
                 )
@@ -197,13 +199,18 @@ final class BrowserHistoryStore {
     /// must start a word of the page's title or address. A site whose name
     /// starts with the text comes first, then the pages visited most.
     func suggestions(for text: String, excluding current: URL? = nil, limit: Int = 2) -> [BrowserVisit] {
+        Self.suggestions(in: visits, for: text, excluding: current, limit: limit)
+    }
+
+    nonisolated static func suggestions(in visits: [BrowserVisit], for text: String,
+                                        excluding current: URL?, limit: Int = 2) -> [BrowserVisit] {
         let typed = Self.typedWords(text)
         guard typed.joined().count >= Self.minimumTypedLetters else { return [] }
         let open = Self.address(of: current)
         let prefix = text.lowercased()
         // Worked out once per page: this runs on every keystroke.
         let found = visits
-            .filter { $0.url != open && Self.isCloseMatch($0, typed: typed) }
+            .filter { !Task.isCancelled && $0.url != open && Self.isCloseMatch($0, typed: typed) }
             .enumerated()
             .map { index, visit in
                 let matchesAddress = visit.displayAddress.lowercased().hasPrefix(prefix)

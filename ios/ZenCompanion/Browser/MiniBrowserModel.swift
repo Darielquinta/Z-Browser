@@ -530,6 +530,7 @@ final class MiniBrowserModel {
     /// the text change that follows does not send another suggest request.
     @ObservationIgnored private var suggestionsSuspended = false
     @ObservationIgnored private var suggestionTask: Task<Void, Never>?
+    @ObservationIgnored private var historyTask: Task<Void, Never>?
     @ObservationIgnored private var suggestionGeneration = 0
 
     // MARK: Error panel
@@ -1157,13 +1158,39 @@ final class MiniBrowserModel {
         history.record(currentURL, title: pageTitle)
     }
 
-    /// The selected suffix stays in UIKit. Only the typed prefix goes to the search engine.
-    @discardableResult
-    func editAddress(_ text: String) -> AddressCompletion? {
+    /// The preview never becomes part of the text sent to the engine.
+    var addressCompletion: AddressCompletion? {
+        guard !isPrivate, let best = historySuggestions.first else { return nil }
+        return AddressCompletion(visit: best, prefix: addressText)
+    }
+
+    func editAddress(_ text: String) {
         addressText = text
         refreshSuggestions(isEditing: true)
-        guard let best = historySuggestions.first else { return nil }
-        return AddressCompletion(visit: best, prefix: text)
+    }
+
+    private func requestHistorySuggestions() {
+        // Invalidate the old preview immediately, even when the new query
+        // has the same prefix. Never open a stale result on a quick Go.
+        if !historySuggestions.isEmpty { historySuggestions = [] }
+        guard !isPrivate, addressText.count >= 2, !history.visits.isEmpty else { return }
+        let visits = history.visits
+        let query = addressText
+        let current = currentURL
+        let generation = suggestionGeneration
+        let lookup = Task.detached(priority: .userInitiated) {
+            BrowserHistoryStore.suggestions(in: visits, for: query, excluding: current)
+        }
+        historyTask = Task { [weak self] in
+            let matches = await withTaskCancellationHandler {
+                await lookup.value
+            } onCancel: {
+                lookup.cancel()
+            }
+            guard let self, !Task.isCancelled, generation == self.suggestionGeneration,
+                  !self.isPrivate, self.addressText == query else { return }
+            self.historySuggestions = matches
+        }
     }
 
     /// Asks for suggestions when [isEditing] and the text is a search query.
@@ -1177,9 +1204,8 @@ final class MiniBrowserModel {
         // Keep the current list until the new answer arrives, so it does not
         // flicker on every keystroke.
         cancelSuggestionRequest(keepingList: true)
-        // Local, so it answers right away and also for a typed address.
-        let visits = isPrivate ? [] : history.suggestions(for: addressText, excluding: currentURL)
-        animateSuggestions { historySuggestions = visits }
+        // Match locally in parallel with the engine, including for URLs.
+        requestHistorySuggestions()
         guard let url = SearchSuggestions.requestURL(for: addressText, engine: searchEngine.current) else {
             animateSuggestions { suggestions = [] }
             return
@@ -1219,11 +1245,18 @@ final class MiniBrowserModel {
     }
 
     /// Test seam. Production never waits on the suggest request.
+    func waitForHistorySuggestions() async {
+        await historyTask?.value
+    }
+
     func waitForSuggestions() async {
+        await waitForHistorySuggestions()
         await suggestionTask?.value
     }
 
     private func cancelSuggestionRequest(keepingList: Bool = false) {
+        historyTask?.cancel()
+        historyTask = nil
         suggestionTask?.cancel()
         suggestionTask = nil
         suggestionGeneration += 1
