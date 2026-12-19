@@ -1,3 +1,4 @@
+import SwiftUI
 import WebKit
 import XCTest
 
@@ -566,6 +567,98 @@ final class MiniBrowserModelTests: XCTestCase {
         XCTAssertTrue(model.suggestions.isEmpty)
     }
 
+    private func nextTurn() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    func testReturnLoadsOnlyAfterEditorRemovalAndOnlyOnce() async throws {
+        let history = makeHistoryStore()
+        history.record(URL(string: "https://reddit.example/"), title: "Reddit")
+        let (model, _) = makeModel(initialURL: nil, history: history)
+        let web = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        model.webView = web
+        for query in ["red", "ordinary search", "c++ & swift"] {
+            model.editAddress(query)
+            await model.waitForSuggestions()
+            if query == "red" { XCTAssertNotNil(model.addressCompletion) }
+            let count = web.loaded.count
+            model.queueAddress(.typed(model.addressText))
+            model.queueAddress(.typed("duplicate"))
+            XCTAssertTrue(model.suggestionRows.isEmpty)
+            await nextTurn()
+            XCTAssertEqual(web.loaded.count, count)
+            model.addressEditorDidClose()
+            XCTAssertEqual(web.loaded.count, count)
+            await nextTurn()
+            XCTAssertEqual(web.loaded.count, count + 1)
+            XCTAssertEqual(web.loaded.last, ZenCompanion.SearchEngine.duckDuckGo.searchURL(for: query))
+        }
+    }
+
+    func testCancelAndClearNeverNavigateAndNextSearchWorks() async throws {
+        let original = try XCTUnwrap(URL(string: "https://example.org/page"))
+        let (model, _) = makeModel(initialURL: original, history: makeHistoryStore())
+        let web = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        model.webView = web
+        model.editAddress("new")
+        model.editAddress("")
+        XCTAssertEqual(model.addressText, "")
+        model.editAddress("new york")
+        model.addressEditorDidClose()
+        await nextTurn()
+        XCTAssertEqual(model.addressText, "example.org")
+        XCTAssertTrue(model.suggestionRows.isEmpty)
+        XCTAssertTrue(web.loaded.isEmpty)
+        model.queueAddress(.typed("example.com"))
+        model.addressEditorDidClose()
+        await nextTurn()
+        XCTAssertEqual(web.loaded.map(\.absoluteString), ["https://example.com"])
+    }
+
+    func testHistorySelectionUsesOriginalURLAfterKeyboardCloses() async {
+        let (model, _) = makeModel(initialURL: nil, history: makeHistoryStore())
+        let web = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        model.webView = web
+        let visit = BrowserVisit(url: "https://news.example/a?edition=us", title: "News",
+                                 lastVisited: Date(), visits: 1)
+        model.queueAddress(.visit(visit))
+        model.addressEditorDidClose()
+        await nextTurn()
+        XCTAssertEqual(web.loaded.first?.absoluteString, visit.url)
+    }
+
+    func testHostedEditorDismissalWithSystemFocus() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: { $0.isKeyWindow })
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        let (model, _) = makeModel(initialURL: nil, history: makeHistoryStore())
+        let web = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        model.webView = web
+        let host = UIHostingController(rootView: EditorProbe(model: model, editing: true))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        for submit in [false, true] {
+            host.rootView = EditorProbe(model: model, editing: true)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            model.editAddress("ordinary search")
+            await model.waitForSuggestions()
+            if submit { model.queueAddress(.typed(model.addressText)) }
+            XCTAssertTrue(web.loaded.isEmpty)
+            host.rootView = EditorProbe(model: model, editing: false)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            XCTAssertEqual(web.loaded.count, submit ? 1 : 0)
+        }
+    }
+
     func testSearchQueryRequestsSuggestionsAndParsesThem() async {
         let client = RecordingSuggestionClient()
         client.body = Data(#"["zen",["zen browser","zen browser download"]]"#.utf8)
@@ -775,5 +868,22 @@ private final class FakeWebView: WKWebView {
     override func reload() -> WKNavigation? {
         reloads += 1
         return nil
+    }
+}
+
+
+private struct EditorProbe: View {
+    let model: MiniBrowserModel
+    let editing: Bool
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        if editing {
+            NativeAddressField(model: model, focus: $focused, ink: .primary, caret: .blue) {
+                model.queueAddress(.typed(model.addressText))
+            }
+        } else {
+            Color.clear
+        }
     }
 }

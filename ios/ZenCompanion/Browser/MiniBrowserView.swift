@@ -25,24 +25,24 @@ struct MiniBrowserView: View {
     var onOpenSettings: () -> Void = {}
 
     @Environment(\.colorScheme) private var scheme
+    @AppStorage(AxolotlTheme.key) private var axolotlTheme = true
     @State private var onCoverDisplay = false
+    @Environment(\.horizontalSizeClass) private var widthClass
+    @Environment(\.verticalSizeClass) private var heightClass
+
+    // The unfolded phone has a regular-width window. Use the same edge
+    // policy on both panels without changing ordinary landscape phones.
+    private var fullWidthPage: Bool {
+        onCoverDisplay || (PageGridGeometry.isPhone && widthClass == .regular && heightClass != .compact)
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var privateTabs = PrivateTabsSettings.shared
     /// Stands in for the frame between the last page going and the cover closing.
     @State private var placeholder = MiniBrowserModel(initialURL: nil)
-    /// The native address field owns the real first responder; this mirrors it
-    /// so the chrome can react (composer, keyboard, selection).
-    @State private var isAddressFocused = false
-    /// Composer is up. Separate from focus so the text field is created
-    /// before it becomes first responder, and removed only after it resigns.
-    @State private var editingAddress = false
-    /// First-frame search chrome when opened from the search pill, so the
-    /// sheet never animates unfocused → focused (X button, toolbar, alignment).
-    @State private var startsInSearch: Bool
-    /// Chrome springs stay off while the sheet presents, so the address bar
-    /// rides the sheet instead of running a second animation.
-    @State private var animateAddressChrome = false
+    @FocusState private var isAddressFocused: Bool
+    /// Own the editor's lifetime independently of keyboard notifications.
+    @State private var editingAddress: Bool
     /// Distance from the screen bottom to the top of the keyboard.
     @State private var keyboardOverlap: CGFloat = 0
     /// Home-indicator inset. The plate fills it; the buttons sit above it.
@@ -157,7 +157,7 @@ struct MiniBrowserView: View {
         self.canSave = canSave
         self.onDismiss = onDismiss
         self.onOpenSettings = onOpenSettings
-        _startsInSearch = State(initialValue: pages.active?.model.opensWithSearch ?? false)
+        _editingAddress = State(initialValue: !startsInOverview && (pages.active?.model.opensWithSearch ?? false))
         _showOverview = State(initialValue: startsInOverview)
         // From home it comes up with the cover, like the browser does.
         _overviewControls = State(initialValue: startsInOverview)
@@ -168,7 +168,7 @@ struct MiniBrowserView: View {
     private var model: MiniBrowserModel { pages.active?.model ?? placeholder }
 
     /// Keyboard focus, the tap that opens the composer, or the search-open first paint.
-    private var addressEditing: Bool { editingAddress || isAddressFocused || startsInSearch }
+    private var addressEditing: Bool { editingAddress }
 
     /// The bar rides above the keyboard while the address is edited, so the
     /// text being typed stays visible. Otherwise it sits on the screen bottom.
@@ -219,7 +219,7 @@ struct MiniBrowserView: View {
 
     // Keep the Duo's status indicators even when browsing with the toolbar hidden.
     private var hideSystemOverlays: Bool {
-        fullscreenShown && (!onCoverDisplay || model.videoFullscreen)
+        fullscreenShown && (!fullWidthPage || model.videoFullscreen)
     }
 
     private var privateChrome: Bool { model.isPrivate && !overviewControls }
@@ -278,8 +278,8 @@ struct MiniBrowserView: View {
                 onToggleMenu: { model.toggleMenu() },
                 onClose: { leaveBrowser() },
                 addressEditing: addressEditing,
-                onPickSuggestion: pickSuggestion,
-                onPickVisit: pickVisit,
+                onPickSuggestion: { closeAddressEditor(.suggestion($0)) },
+                onPickVisit: { closeAddressEditor(.visit($0)) },
                 onOpenPages: openOverview,
                 overviewShown: overviewControls,
                 onNewPage: { openNewPage() },
@@ -313,7 +313,7 @@ struct MiniBrowserView: View {
                         pageSpan: paneWidth + PageHostView.pageGap,
                         onBeginAddressEdit: beginAddressEditing,
                         onCancel: cancelAddressEditing,
-                        onSubmit: submitAddress,
+                        onSubmit: { closeAddressEditor(.typed(model.addressText)) },
                         onReturnToOpener: returnToOpener,
                         onSwipeStart: beginSwipe,
                         onSwipeEnd: finishSwipe,
@@ -378,6 +378,10 @@ struct MiniBrowserView: View {
                                     errorPanel(error)
                                 } else if model.isPrivate, model.opensWithSearch, !holdsNewPageSearch {
                                     incognitoNote
+                                } else if axolotlTheme, model.opensWithSearch, !model.isPrivate,
+                                          !holdsNewPageSearch, !model.isLoading, !pageFloats,
+                                          model.addressText.isEmpty {
+                                    AxolotlStartPage(bottomInset: chromeBottomInset + 120)
                                 }
                             }
                             // The page under the flight is still the old one.
@@ -640,9 +644,9 @@ struct MiniBrowserView: View {
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { privateCoverFade = 0 }
             }
-            // Let the native time and battery float over the cover page.
+            // Let the native time and battery float over either Duo panel.
             // Only the system indicators need the horizontal safe area.
-            .ignoresSafeArea(.container, edges: model.videoFullscreen ? .all : (onCoverDisplay ? [.horizontal, .bottom] : .bottom))
+            .ignoresSafeArea(.container, edges: model.videoFullscreen ? .all : (fullWidthPage ? [.horizontal, .bottom] : .bottom))
             .ignoresSafeArea(.keyboard)
             .presentationBackground(pages.active == nil ? Palette.background(scheme) : barBackground)
             .modifier(BrowserDialogPresenter(model: model))
@@ -711,10 +715,6 @@ struct MiniBrowserView: View {
                     keyboardOverlap = overlap
                 }
             }
-            .animation(
-                animateAddressChrome ? .spring(response: 0.35, dampingFraction: 0.85) : nil,
-                value: addressEditing
-            )
             .animation(barMotion, value: barCollapsed)
             .animation(barMotion, value: model.findBarShown)
             .animation(.spring(response: 0.38, dampingFraction: 0.86), value: model.pinNotice != nil)
@@ -728,14 +728,6 @@ struct MiniBrowserView: View {
             .tint(Palette.ink(scheme))
             .onAppear {
                 safeBottom = Self.windowSafeBottom()
-                // Opened from home for the overview, no page has asked for this.
-                if pages.active != nil, model.opensWithSearch {
-                    isAddressFocused = true
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(450))
-                    animateAddressChrome = true
-                }
             }
             .onChange(of: model.currentURL) { _, newURL in
                 model.currentURLDidChange(newURL, isAddressFocused: isAddressFocused)
@@ -754,18 +746,13 @@ struct MiniBrowserView: View {
             .onChange(of: isAddressFocused) { _, focused in
                 if focused {
                     model.collapseMenu()
-                } else {
-                    // Resign first. Remove the field and restore the short
-                    // label only after that update, so the text write cannot
-                    // hit a live editor.
+                } else if editingAddress {
+                    // External keyboard dismissal. Allow the system submit
+                    // event from the same keystroke to take precedence.
+                    let owner = model
                     DispatchQueue.main.async {
-                        guard !isAddressFocused else { return }
-                        editingAddress = false
-                        startsInSearch = false
-                        DispatchQueue.main.async {
-                            guard !isAddressFocused else { return }
-                            model.restoreAddressDisplay()
-                        }
+                        guard owner === model, editingAddress, !isAddressFocused else { return }
+                        closeAddressEditor()
                     }
                 }
             }
@@ -956,7 +943,7 @@ struct MiniBrowserView: View {
             // Dynamic Island, or (Settings › Appearance) clear of it, with
             // the strips beside it in the page's own background, as in
             // Safari. Not while it flies to a card, which is the page alone.
-            reachesSides: !onCoverDisplay && sideways && !pageFloats && !showOverview && !revealingNewPage && !model.videoFullscreen,
+            reachesSides: !fullWidthPage && sideways && !pageFloats && !showOverview && !revealingNewPage && !model.videoFullscreen,
             behindIsland: pageBehindIsland,
             sideColor: model.sideColor,
             onCoverDisplayChange: { onCoverDisplay = $0 },
@@ -1075,7 +1062,6 @@ private extension MiniBrowserView {
     func applySectionSwitch(toPrivate: Bool) {
         if isAddressFocused { isAddressFocused = false }
         editingAddress = false
-        startsInSearch = false
         pages.showSection(private: toPrivate)
         // A fresh grid, with the other section's cards, showing its newest.
         deckGeneration += 1
@@ -1107,9 +1093,7 @@ private extension MiniBrowserView {
         if isAddressFocused { isAddressFocused = false }
         keyboardOverlap = 0
         guard model.opensWithSearch else {
-            holdChromeAnimation()
             editingAddress = false
-            startsInSearch = false
             model.restoreAddressDisplay()
             return
         }
@@ -1118,19 +1102,7 @@ private extension MiniBrowserView {
     }
 
     private func startNewPageSearch() {
-        startsInSearch = true
         editingAddress = true
-        DispatchQueue.main.async { isAddressFocused = true }
-    }
-
-    /// The chrome's springs belong to the user editing the address, not to a
-    /// page change: they would run the bar through a morph mid-switch.
-    private func holdChromeAnimation() {
-        animateAddressChrome = false
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(450))
-            animateAddressChrome = true
-        }
     }
 
     /// How far up the finger has to go for the page to reach its card's size.
@@ -1736,27 +1708,17 @@ private extension MiniBrowserView {
     }
 
     private func cancelAddressEditing() {
-        if model.pageURL != nil {
-            if isAddressFocused {
-                isAddressFocused = false
-            } else {
-                editingAddress = false
-                startsInSearch = false
-                model.restoreAddressDisplay()
-            }
-        } else if let page = pages.active {
-            // A new page nothing was typed into: it ends, and the page before
-            // it comes back. The last one stays, as a blank page with the
-            // keyboard down: the browser is the main screen.
+        guard editingAddress else { return }
+        closeAddressEditor()
+        guard model.pageURL == nil, let page = pages.active else { return }
+        // Keep the last tab. On a new tab, wait for the editor to leave
+        // before starting a swipe or activating a different page.
+        DispatchQueue.main.async {
+            guard pages.activeID == page.id, !editingAddress, model.pageURL == nil else { return }
             if let previous = pages.neighbours.previous {
                 slideBack(from: page, to: previous)
             } else if pages.pages.count > 1 {
                 pages.close(page.id)
-            } else if isAddressFocused {
-                isAddressFocused = false
-            } else {
-                editingAddress = false
-                startsInSearch = false
             }
         }
     }
@@ -1766,14 +1728,6 @@ private extension MiniBrowserView {
     private func slideBack(from page: OpenPage, to previous: OpenPage) {
         pages.prepareNeighbours()
         peeking = true
-        // Resign first: the field goes once it has let go, so the keyboard
-        // leaves with the page instead of waiting for it.
-        if isAddressFocused {
-            isAddressFocused = false
-        } else {
-            editingAddress = false
-            startsInSearch = false
-        }
         withAnimation(
             .spring(duration: 0.34, bounce: 0),
             completionCriteria: .logicallyComplete
@@ -1808,33 +1762,15 @@ private extension MiniBrowserView {
         )
     }
 
-    private func submitAddress(_ completed: BrowserVisit?) {
-        // Resolve first. Closing the field clears the "just submitted" latch,
-        // and a text change in between must not start a suggest request.
-        if let completed {
-            model.openVisit(completed)
-        } else {
-            model.submitAddress()
-        }
-        endAddressEditing()
-    }
-
-    private func pickSuggestion(_ suggestion: String) {
-        model.selectSuggestion(suggestion)
-        endAddressEditing()
-    }
-
-    private func pickVisit(_ visit: BrowserVisit) {
-        model.openVisit(visit)
-        endAddressEditing()
-    }
-
-    private func endAddressEditing() {
-        if isAddressFocused {
+    private func closeAddressEditor(_ submission: MiniBrowserModel.AddressSubmission? = nil) {
+        guard editingAddress else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if let submission { model.queueAddress(submission) }
             isAddressFocused = false
-        } else {
             editingAddress = false
-            startsInSearch = false
+            keyboardOverlap = 0
         }
     }
 

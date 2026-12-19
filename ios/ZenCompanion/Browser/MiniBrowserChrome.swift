@@ -106,6 +106,8 @@ struct MiniBrowserChrome<NavBar: View>: View {
     @ViewBuilder var navBar: () -> NavBar
 
     @Environment(\.colorScheme) private var scheme
+    @AppStorage(AxolotlTheme.key) private var axolotlTheme = true
+    private var themed: Bool { axolotlTheme && !model.isPrivate }
     @Environment(\.browserInk) private var inkOverride
     /// The app's ink, or the system's white on a private page.
     private var ink: Color { inkOverride ?? Palette.ink(scheme) }
@@ -124,13 +126,6 @@ struct MiniBrowserChrome<NavBar: View>: View {
 
     private var motion: Animation {
         reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.82)
-    }
-
-    /// The suggestion list's motion: short and ease-out, with no bounce, so a
-    /// row arriving does not kick the panel. Reduce Motion keeps a quicker
-    /// fade and drops the travel.
-    private var suggestionMotion: Animation {
-        reduceMotion ? .easeOut(duration: 0.12) : .easeOut(duration: 0.26)
     }
 
     private var menuOpen: Bool { model.menuExpanded }
@@ -178,12 +173,11 @@ struct MiniBrowserChrome<NavBar: View>: View {
                 suggestionList
                     .frame(maxWidth: .infinity)
                     .floatingGlassPanel(cornerRadius: 26)
-                    .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
-                        insertion: .scale(scale: 0.88, anchor: .bottom)
-                            .combined(with: .opacity),
-                        removal: .opacity
-                            .combined(with: .scale(scale: 0.95, anchor: .bottom))
-                    ))
+                    .transition(.identity)
+                    .transaction { transaction in
+                        transaction.animation = nil
+                        transaction.disablesAnimations = true
+                    }
             }
 
             // One row, Safari-style. The bar stays mounted under the overview's
@@ -234,15 +228,9 @@ struct MiniBrowserChrome<NavBar: View>: View {
                 await RaindropSettings.shared.refreshRecentLinks()
             }
         }
-        .onChange(of: addressEditing) { _, editing in
-            if !editing { model.refreshSuggestions(isEditing: false) }
-        }
         .animation(motion, value: overviewShown)
         .animation(motion, value: model.menuExpanded)
         .animation(motion, value: model.menuSiteSettings)
-        // The list arrives on its own, so its own motion is what carries it:
-        // the column's height and the rows' opacity together.
-        .animation(suggestionMotion, value: model.suggestionRows)
         // Chrome, not content: the rows have fixed 44pt metrics, so type stops
         // at the first accessibility size instead of overflowing the bar.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
@@ -253,8 +241,7 @@ struct MiniBrowserChrome<NavBar: View>: View {
     /// Rank one sits just above the field. Late engine answers grow upwards.
     private var addressRows: [AddressSuggestion] {
         var rows = model.suggestionRows
-        // Go accepts an inline completion. Keep a direct search for the
-        // typed words available even if the engine never returns a match.
+        // Keep a direct search alongside a matching history link.
         let query = model.addressText
         if model.addressCompletion != nil, BrowserInput.typedURL(query) == nil {
             rows.removeAll { $0.visit == nil && $0.text.lowercased() == query.lowercased() }
@@ -278,19 +265,20 @@ struct MiniBrowserChrome<NavBar: View>: View {
                     suggestionRow(row, last: row.id == rows.first?.id)
                 }
                 .buttonStyle(SuggestionPressStyle())
-                .transition(.opacity)
             }
         }
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
 
-        return ViewThatFits(in: .vertical) {
-            content.fixedSize(horizontal: false, vertical: true)
-            ScrollView { content }
-                .defaultScrollAnchor(.bottom)
-                .scrollDismissesKeyboard(.never)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        // Keep a single results tree during keyboard frame changes. If space
+        // runs out, keep the closest match next to the field and scroll up.
+        let height = 12 + CGFloat(rows.count) * 44
+        return ScrollView { content }
+            .defaultScrollAnchor(.bottom)
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.never)
+            .frame(idealHeight: height, maxHeight: height)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     /// A page prints its name over its address, a search phrase prints alone.
@@ -298,7 +286,7 @@ struct MiniBrowserChrome<NavBar: View>: View {
         HStack(spacing: 10) {
             Image(systemName: row.visit == nil ? "magnifyingglass" : "clock")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(ink.opacity(0.45))
+                .foregroundStyle(themed && row.visit != nil ? AxolotlTheme.iris(scheme) : ink.opacity(0.45))
                 .frame(width: 22, height: 22)
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: row.text)
@@ -332,7 +320,7 @@ struct MiniBrowserChrome<NavBar: View>: View {
         Button(action: onOpenPages) {
             Image(systemName: "square.on.square")
                 .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(ink.opacity(0.85))
+                .foregroundStyle(themed ? AxolotlTheme.iris(scheme) : ink.opacity(0.85))
                 .frame(width: MiniBrowserChromeMetrics.navBarHeight, height: MiniBrowserChromeMetrics.navBarHeight)
                 .contentShape(Circle())
                 .hoverEffect(.highlight)
@@ -499,7 +487,7 @@ struct MiniBrowserChrome<NavBar: View>: View {
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: glyphSize, weight: .semibold))
-                .foregroundStyle(ink)
+                .foregroundStyle(themed ? AxolotlTheme.iris(scheme) : ink)
                 .frame(width: side, height: side)
                 .contentShape(Circle())
                 .hoverEffect(.highlight)
@@ -650,6 +638,17 @@ struct MiniBrowserChrome<NavBar: View>: View {
                 desktopRow
                 rowDivider
                 appLinksRow
+                rowDivider
+                Toggle(isOn: $axolotlTheme) {
+                    HStack(spacing: 10) {
+                        AxolotlPatch().frame(width: 30, height: 20)
+                        Text("Axolotl theme")
+                            .zenFont(16, weight: .medium, design: .rounded)
+                            .foregroundStyle(ink)
+                    }
+                }
+                .tint(AxolotlTheme.iris(scheme))
+                .frame(minHeight: 48)
                 rowDivider
                 zoomRow
                 rowDivider
@@ -1480,14 +1479,14 @@ struct MiniBrowserTopBar: View {
     var page: OpenPage?
     var pages: OpenPagesStore
     var addressEditing: Bool
-    @Binding var isAddressFocused: Bool
+    let isAddressFocused: FocusState<Bool>.Binding
     /// How far the swipe between pages has moved the page.
     @Binding var swipeOffset: CGFloat
     /// One page plus the gap: the distance the page travels in a full swipe.
     var pageSpan: CGFloat
     var onBeginAddressEdit: () -> Void
     var onCancel: () -> Void
-    var onSubmit: (BrowserVisit?) -> Void
+    var onSubmit: () -> Void
     /// Back with nothing left to go back to, on a page a link opened.
     var onReturnToOpener: () -> Void
     var onSwipeStart: () -> Void
@@ -1503,6 +1502,8 @@ struct MiniBrowserTopBar: View {
     var onFullscreen: () -> Void = {}
 
     @Environment(\.colorScheme) private var scheme
+    @AppStorage(AxolotlTheme.key) private var axolotlTheme = true
+    private var themed: Bool { axolotlTheme && !model.isPrivate }
     @Environment(\.browserInk) private var inkOverride
     /// The app's ink, or the system's white on a private page.
     private var ink: Color { inkOverride ?? Palette.ink(scheme) }
@@ -1566,11 +1567,12 @@ struct MiniBrowserTopBar: View {
                 .padding(.horizontal, 4)
                 .frame(height: barHeight)
                 .background {
-                    LoadingFill(model: model, tint: ink.opacity(0.1))
+                    LoadingFill(model: model, tint: themed ? AxolotlTheme.iris(scheme).opacity(0.18) : ink.opacity(0.1))
                     // A page brings its own load: nothing carries over a switch.
                     .id(page?.id)
                 }
                 .floatingGlassCapsule()
+                .overlay { AxolotlRim(enabled: themed) }
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
                 .offset(x: barOffset)
                 .background { peekBars }
@@ -1818,7 +1820,8 @@ struct MiniBrowserTopBar: View {
             Image(systemName: saved ? "cloud.fill" : "cloud")
                 .font(.system(size: Self.pillGlyphSize, weight: .semibold))
                 // Greyed like the other unavailable buttons on a private tab.
-                .foregroundStyle(ink.opacity(model.isPrivate ? 0.3 : model.raindropSaving ? 0.35 : 0.85))
+                .foregroundStyle((themed && saved ? AxolotlTheme.rose(scheme) : ink)
+                    .opacity(model.isPrivate ? 0.3 : model.raindropSaving ? 0.35 : 0.85))
                 .frame(width: Self.pillSlot, height: barHeight)
                 .contentShape(Rectangle())
                 .hoverEffect(.highlight)
@@ -1920,17 +1923,10 @@ struct MiniBrowserTopBar: View {
     private var editor: some View {
         HStack(spacing: 0) {
             NativeAddressField(
-                text: model.addressText,
-                completion: model.addressCompletion,
-                onEdit: model.editAddress,
-                placeholder: String(localized: "browser.search_placeholder"),
-                ink: UIColor(ink),
-                // The system tint, so caret and selection use the usual iOS accent.
-                caret: UIColor.tintColor,
-                isFocused: isAddressFocused,
-                onSubmit: onSubmit,
-                onFocusChange: { focused in isAddressFocused = focused }
+                model: model, focus: isAddressFocused, ink: ink,
+                caret: themed ? AxolotlTheme.iris(scheme) : Color.accentColor, onSubmit: onSubmit
             )
+            .id(ObjectIdentifier(model))
             // Private tabs have their own section in the overview now, so a
             // new page no longer offers to turn private here.
             if !model.addressText.isEmpty {
@@ -1944,14 +1940,8 @@ struct MiniBrowserTopBar: View {
         .padding(.trailing, 2)
         .frame(height: barHeight)
         .floatingGlassCapsule()
+        .overlay { AxolotlRim(enabled: themed) }
         .accessibilityLabel(Text("browser.search_placeholder"))
-        .onAppear {
-            // The field is created before it can become first responder.
-            DispatchQueue.main.async {
-                guard addressEditing else { return }
-                isAddressFocused = true
-            }
-        }
     }
 
     /// Clears the address while typing. Drawn here rather than by the text

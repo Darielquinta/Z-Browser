@@ -195,42 +195,20 @@ final class BrowserHistoryTests: XCTestCase {
         XCTAssertTrue(model.historySuggestions.isEmpty)
     }
 
-    func testLongCompletionLeavesTypedTextAndCaretAloneAndDefersGo() async throws {
-        let visit = BrowserVisit(url: "https://news.example/" + String(repeating: "path/", count: 80),
-                                 title: "News", lastVisited: date(1), visits: 1)
-        let match = try XCTUnwrap(AddressCompletion(visit: visit, prefix: "new"))
-        var submissions: [BrowserVisit?] = []
-        var typed = ""
-        let editor = NativeAddressField(
-            text: "", completion: nil, onEdit: { typed = $0 }, placeholder: "Search",
-            ink: .label, caret: .systemBlue, isFocused: true,
-            onSubmit: { submissions.append($0) }, onFocusChange: { _ in }
-        )
-        let coordinator = editor.makeCoordinator()
-        let field = AddressTextField(frame: CGRect(x: 0, y: 0, width: 200, height: 44))
-        field.addSubview(field.preview)
-        field.font = .systemFont(ofSize: 17)
-        XCTAssertTrue(coordinator.textField(field, shouldChangeCharactersIn: NSRange(location: 0, length: 0),
-                                            replacementString: "new"))
-        field.text = "new"
-        field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
-        coordinator.editingChanged(field)
-        coordinator.parent.text = typed
-        coordinator.parent.completion = match
-        coordinator.updatePreview(in: field)
-        field.layoutIfNeeded()
-        XCTAssertEqual(field.text, "new")
-        XCTAssertEqual(typed, "new")
-        XCTAssertTrue(field.cursorAtEnd)
-        XCTAssertFalse(field.preview.isHidden)
-        XCTAssertLessThanOrEqual(field.preview.frame.maxX, field.bounds.maxX)
-        XCTAssertFalse(coordinator.textFieldShouldReturn(field))
-        XCTAssertFalse(coordinator.textFieldShouldReturn(field))
-        XCTAssertTrue(submissions.isEmpty)
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async { continuation.resume() }
-        }
-        XCTAssertEqual(submissions, [visit])
+    func testLongCompletionIsSeparateFromTheDraftAndClearRemovesIt() async throws {
+        let store = makeStore()
+        let saved = "https://news.example/" + String(repeating: "path/", count: 80)
+        store.record(url(saved), title: "News")
+        let model = MiniBrowserModel(initialURL: nil, preferences: FakePreferences(),
+                                     suggestionClient: RecordingSuggestionClient(), history: store)
+        model.editAddress("new")
+        await model.waitForHistorySuggestions()
+        XCTAssertEqual(model.addressCompletion?.visit.url, saved)
+        XCTAssertEqual(model.addressText, "new")
+        model.editAddress("")
+        XCTAssertNil(model.addressCompletion)
+        XCTAssertTrue(model.suggestionRows.isEmpty)
+        XCTAssertEqual(model.addressText, "")
     }
 
     func testURLPrefixOutranksMoreFrequentWordMatches() {

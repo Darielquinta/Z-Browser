@@ -526,9 +526,14 @@ final class MiniBrowserModel {
         return rows + SearchSuggestions.fitting(unseen, beside: rows.count).map(AddressSuggestion.phrase)
     }
 
-    /// Set while a suggestion was just chosen or the field was submitted, so
-    /// the text change that follows does not send another suggest request.
-    @ObservationIgnored private var suggestionsSuspended = false
+    /// Captured before the editor disappears. Only the editor's owner can
+    /// consume it, even if another tab becomes active while the keyboard closes.
+    enum AddressSubmission: Equatable {
+        case typed(String)
+        case suggestion(String)
+        case visit(BrowserVisit)
+    }
+    @ObservationIgnored private var pendingAddress: AddressSubmission?
     @ObservationIgnored private var suggestionTask: Task<Void, Never>?
     @ObservationIgnored private var historyTask: Task<Void, Never>?
     @ObservationIgnored private var suggestionGeneration = 0
@@ -1119,28 +1124,41 @@ final class MiniBrowserModel {
 
     // MARK: - Address field intents
 
-    func submitAddress() {
-        suggestionsSuspended = true
+    /// Return and row taps only capture the intent. No WebKit calls, keyboard
+    /// work, or writes to the live editor happen during submission.
+    func queueAddress(_ submission: AddressSubmission) {
+        guard pendingAddress == nil else { return }
+        pendingAddress = submission
         cancelSuggestionRequest()
-        guard let url = BrowserInput.resolve(addressText, engine: searchEngine.current) else { return }
-        load(url: url)
     }
 
-    /// A tapped suggestion searches; only an explicit http(s) address loads
-    /// directly (see `SearchSuggestions.target`).
-    func selectSuggestion(_ suggestion: String) {
-        suggestionsSuspended = true
+    func addressEditorDidClose() {
         cancelSuggestionRequest()
-        addressText = suggestion
-        guard let url = SearchSuggestions.target(of: suggestion, engine: searchEngine.current) else { return }
-        load(url: url)
-    }
-
-    /// A page from the history, picked while typing an address.
-    func openVisit(_ visit: BrowserVisit) {
-        suggestionsSuspended = true
-        cancelSuggestionRequest()
-        loadVisit(visit)
+        let submission = pendingAddress
+        pendingAddress = nil
+        // The field has left the hierarchy. Let SwiftUI finish the removal
+        // transaction before WebKit gets a chance to request input focus.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard let submission else {
+                if self.pageURL != nil || self.failedURL != nil {
+                    self.restoreAddressDisplay()
+                } else {
+                    self.addressText = ""
+                }
+                return
+            }
+            let destination: URL?
+            switch submission {
+            case .typed(let text):
+                destination = BrowserInput.resolve(text, engine: self.searchEngine.current)
+            case .suggestion(let text):
+                destination = SearchSuggestions.target(of: text, engine: self.searchEngine.current)
+            case .visit(let visit):
+                destination = URL(string: visit.url)
+            }
+            if let destination { self.load(url: destination) }
+        }
     }
 
     /// A page from the history, picked outside the address field.
@@ -1196,8 +1214,7 @@ final class MiniBrowserModel {
     /// Asks for suggestions when [isEditing] and the text is a search query.
     /// A URL, blank text, a custom engine, or a closed field sends nothing.
     func refreshSuggestions(isEditing: Bool) {
-        if !isEditing || suggestionsSuspended {
-            if !isEditing { suggestionsSuspended = false }
+        if !isEditing || pendingAddress != nil {
             cancelSuggestionRequest()
             return
         }
@@ -1207,7 +1224,7 @@ final class MiniBrowserModel {
         // Match locally in parallel with the engine, including for URLs.
         requestHistorySuggestions()
         guard let url = SearchSuggestions.requestURL(for: addressText, engine: searchEngine.current) else {
-            animateSuggestions { suggestions = [] }
+            suggestions = []
             return
         }
         let generation = suggestionGeneration
@@ -1222,26 +1239,14 @@ final class MiniBrowserModel {
                 let data = try await client.fetch(url)
                 guard !Task.isCancelled, generation == suggestionGeneration else { return }
                 let parsed = SearchSuggestions.parse(data)
-                animateSuggestions { suggestions = parsed }
+                suggestions = parsed
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, generation == suggestionGeneration else { return }
-                animateSuggestions { suggestions = [] }
+                suggestions = []
             }
         }
-    }
-
-    /// The list arrives on its own, so nobody else animates it. The change
-    /// has to be one transaction for the whole screen: the column grows
-    /// upwards as the list comes, and animated only from inside, its new
-    /// place is taken at once and the address field jumps up and springs back.
-    /// Short and ease-out, so a row never kicks the bar.
-    private func animateSuggestions(_ change: () -> Void) {
-        let motion: Animation = UIAccessibility.isReduceMotionEnabled
-            ? .easeOut(duration: 0.12)
-            : .easeOut(duration: 0.26)
-        withAnimation(motion, change)
     }
 
     /// Test seam. Production never waits on the suggest request.
@@ -1261,10 +1266,8 @@ final class MiniBrowserModel {
         suggestionTask = nil
         suggestionGeneration += 1
         if !keepingList {
-            animateSuggestions {
-                if !suggestions.isEmpty { suggestions = [] }
-                if !historySuggestions.isEmpty { historySuggestions = [] }
-            }
+            if !suggestions.isEmpty { suggestions = [] }
+            if !historySuggestions.isEmpty { historySuggestions = [] }
         }
     }
 
