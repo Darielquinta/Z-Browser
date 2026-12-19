@@ -170,10 +170,13 @@ struct MiniBrowserChrome<NavBar: View>: View {
 
             // Only while the address field is open. The list grows out of the
             // bar the same way the page menu does, and shares its glass.
-            if addressEditing, !model.suggestionRows.isEmpty {
+            if addressEditing, model.addressText.isEmpty || model.addressText == model.pageURL?.absoluteString {
+                if !model.isPrivate {
+                    AddressBookmarks { url in onPickSuggestion(url.absoluteString) }
+                }
+            } else if addressEditing, !model.suggestionRows.isEmpty {
                 suggestionList
                     .frame(maxWidth: .infinity)
-                    .fixedSize(horizontal: false, vertical: true)
                     .floatingGlassPanel(cornerRadius: 26)
                     .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
                         insertion: .scale(scale: 0.88, anchor: .bottom)
@@ -226,11 +229,13 @@ struct MiniBrowserChrome<NavBar: View>: View {
         // the suggestion list grows in, the bar and dock that were already on
         // screen change their look. Each control keeps its own `.glassEffect`
         // so the chrome looks the same whatever is open.
-        .onChange(of: model.addressText) { _, _ in
-            model.refreshSuggestions(isEditing: addressEditing)
+        .task(id: addressEditing && !model.isPrivate ? RaindropSettings.shared.bookmarkRevision : nil) {
+            if addressEditing && !model.isPrivate {
+                await RaindropSettings.shared.refreshRecentLinks()
+            }
         }
         .onChange(of: addressEditing) { _, editing in
-            model.refreshSuggestions(isEditing: editing)
+            if !editing { model.refreshSuggestions(isEditing: false) }
         }
         .animation(motion, value: overviewShown)
         .animation(motion, value: model.menuExpanded)
@@ -245,17 +250,11 @@ struct MiniBrowserChrome<NavBar: View>: View {
 
     // MARK: - Suggestions
 
-    /// Part of the address editing state, not a new layer: the rows use the
-    /// same ink and row height as the menu, and the panel sits in the space
-    /// above the bar that only exists while typing.
-    ///
-    /// One list, keyed by what each row says. The model merges the history and
-    /// the answer, so the answer arriving can only add a row: a page from the
-    /// history keeps its place at the top, and a row that stays is not rebuilt
-    /// when the rows around it change.
+    /// Rank one sits just above the field. Late engine answers grow upwards.
     private var suggestionList: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(model.suggestionRows.enumerated()), id: \.element.id) { index, row in
+        let rows = model.suggestionRows
+        let content = VStack(spacing: 0) {
+            ForEach(rows.reversed()) { row in
                 Button {
                     if let visit = row.visit {
                         onPickVisit(visit)
@@ -263,15 +262,27 @@ struct MiniBrowserChrome<NavBar: View>: View {
                         onPickSuggestion(row.text)
                     }
                 } label: {
-                    suggestionRow(row, last: index == model.suggestionRows.count - 1)
+                    suggestionRow(row, last: row.id == rows.first?.id)
                 }
                 .buttonStyle(SuggestionPressStyle())
-                // Only the rows that come or go fade; the rest stay still.
                 .transition(.opacity)
             }
         }
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
+
+        return ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollViewReader { proxy in
+                ScrollView { content }
+                    .defaultScrollAnchor(.bottom)
+                    .scrollDismissesKeyboard(.never)
+                    .onChange(of: model.addressText) { _, _ in
+                        if let best = rows.first { proxy.scrollTo(best.id, anchor: .bottom) }
+                    }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     /// A page prints its name over its address, a search phrase prints alone.
@@ -1468,7 +1479,7 @@ struct MiniBrowserTopBar: View {
     var pageSpan: CGFloat
     var onBeginAddressEdit: () -> Void
     var onCancel: () -> Void
-    var onSubmit: () -> Void
+    var onSubmit: (BrowserVisit?) -> Void
     /// Back with nothing left to go back to, on a page a link opened.
     var onReturnToOpener: () -> Void
     var onSwipeStart: () -> Void
@@ -1901,7 +1912,8 @@ struct MiniBrowserTopBar: View {
     private var editor: some View {
         HStack(spacing: 0) {
             NativeAddressField(
-                text: Binding(get: { model.addressText }, set: { model.addressText = $0 }),
+                text: model.addressText,
+                onEdit: model.editAddress,
                 placeholder: String(localized: "browser.search_placeholder"),
                 ink: UIColor(ink),
                 // The system tint, so caret and selection use the usual iOS accent.
@@ -1939,7 +1951,7 @@ struct MiniBrowserTopBar: View {
     /// other, and its touch area is only as big as its glyph.
     private var clearButton: some View {
         Button {
-            model.addressText = ""
+            model.editAddress("")
         } label: {
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: 17, weight: .semibold))
@@ -2048,6 +2060,46 @@ private struct ActiveDownloadCount: View {
                 .zenFont(13, weight: .semibold, design: .rounded)
                 .foregroundStyle(Color.primary.opacity(0.6))
                 .monospacedDigit()
+        }
+    }
+}
+
+/// Quick access to pinned sites and the newest saved links. Only the
+/// favicon is visible. VoiceOver can read the destination of each button.
+private struct AddressBookmarks: View {
+    let open: (URL) -> Void
+    private let raindrop = RaindropSettings.shared
+
+    private var links: [URL] {
+        var seen = Set<URL>()
+        let pinned = BrowserEssentials.shared.items.map(\.url)
+        return (pinned + raindrop.recentLinks).filter { BrowserInput.isWebAddress($0) && seen.insert($0).inserted }
+    }
+
+    var body: some View {
+        let urls = links
+        Group {
+            if !urls.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 6) {
+                        ForEach(urls, id: \.self) { url in
+                            Button {
+                                open(url)
+                            } label: {
+                                Favicon(urlString: url.absoluteString, size: 32)
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text(verbatim: url.absoluteString))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .frame(height: 60)
+                .scrollDismissesKeyboard(.never)
+                .floatingGlassPanel(cornerRadius: 26)
+            }
         }
     }
 }

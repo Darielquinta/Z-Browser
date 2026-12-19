@@ -26,6 +26,34 @@ struct BrowserVisit: Codable, Equatable, Identifiable {
     }
 }
 
+/// The field selects only the proposed suffix. Go opens the stored URL,
+/// including its original scheme, path, trailing slash and query.
+struct AddressCompletion: Equatable {
+    let visit: BrowserVisit
+    let text: String
+
+    init?(visit: BrowserVisit, prefix: String) {
+        guard !prefix.isEmpty, !prefix.contains(where: \.isWhitespace) else { return nil }
+        var candidate = visit.url
+        if !prefix.contains("://"), let scheme = candidate.range(of: "://") {
+            candidate = String(candidate[scheme.upperBound...])
+            if candidate.hasPrefix("www."), !prefix.lowercased().hasPrefix("www.") {
+                candidate.removeFirst(4)
+            }
+        }
+        // Ignore case for the host only. A differently cased path can point elsewhere.
+        let hostStart = candidate.range(of: "://")?.upperBound ?? candidate.startIndex
+        let hostEnd = candidate[hostStart...].firstIndex { $0 == "/" || $0 == "?" } ?? candidate.endIndex
+        let hostLength = candidate.distance(from: candidate.startIndex, to: hostEnd)
+        let typedHost = prefix.prefix(hostLength)
+        guard candidate.count > prefix.count,
+              candidate.lowercased().hasPrefix(typedHost.lowercased()),
+              candidate[hostEnd...].hasPrefix(prefix.dropFirst(hostLength)) else { return nil }
+        self.visit = visit
+        text = prefix + candidate.dropFirst(prefix.count)
+    }
+}
+
 /// The pages opened in the browser, on this phone only: it never enters Zen's
 /// data and stays out of device backups. It is the phone's, not the account's,
 /// so signing out keeps it; entries go one at a time, from the history list.
@@ -172,12 +200,19 @@ final class BrowserHistoryStore {
         let typed = Self.typedWords(text)
         guard typed.joined().count >= Self.minimumTypedLetters else { return [] }
         let open = Self.address(of: current)
+        let prefix = text.lowercased()
         // Worked out once per page: this runs on every keystroke.
         let found = visits
             .filter { $0.url != open && Self.isCloseMatch($0, typed: typed) }
             .enumerated()
-            .map { (visit: $0.element, order: $0.offset, namesSite: $0.element.host.lowercased().hasPrefix(typed[0])) }
+            .map { index, visit in
+                let matchesAddress = visit.displayAddress.lowercased().hasPrefix(prefix)
+                    || visit.url.lowercased().hasPrefix(prefix)
+                return (visit: visit, order: index, matchesAddress: matchesAddress,
+                        namesSite: visit.host.lowercased().hasPrefix(typed[0]))
+            }
         let ranked = found.sorted { a, b in
+            if a.matchesAddress != b.matchesAddress { return a.matchesAddress }
             if a.namesSite != b.namesSite { return a.namesSite }
             if a.visit.visits != b.visit.visits { return a.visit.visits > b.visit.visits }
             return a.order < b.order

@@ -158,6 +158,39 @@ final class BrowserHistoryTests: XCTestCase {
         XCTAssertTrue(store.suggestions(for: "sign python").isEmpty)
     }
 
+    func testCompletionPreservesTheStoredURLAndTypedPrefix() {
+        let store = makeStore()
+        let saved = "http://www.news.example/Local/?edition=US"
+        store.record(url(saved), title: "Latest Stories")
+        let model = MiniBrowserModel(initialURL: nil, preferences: FakePreferences(), history: store)
+        let match = model.editAddress("News.ex")
+        XCTAssertEqual(match?.text, "News.example/Local/?edition=US")
+        XCTAssertEqual(match?.visit.url, saved)
+        XCTAssertEqual(model.addressText, "News.ex")
+        XCTAssertEqual(model.editAddress("http://www.news.ex")?.text, saved)
+        XCTAssertNil(model.editAddress("news.example/local"))
+        XCTAssertNil(model.editAddress("latest stories"))
+        XCTAssertNil(model.editAddress(""))
+    }
+
+    func testURLPrefixOutranksMoreFrequentWordMatches() {
+        let store = makeStore()
+        store.record(url("https://example.com/news"), title: "Updates")
+        for _ in 0..<3 {
+            store.record(url("https://example.com/archive/news"), title: "News archive")
+        }
+        XCTAssertEqual(store.suggestions(for: "example.com/ne").first?.url, "https://example.com/news")
+    }
+
+    func testPrivateEditorDoesNotCompleteFromNormalHistory() {
+        let store = makeStore()
+        store.record(url("https://news.example/"), title: "News")
+        let model = MiniBrowserModel(initialURL: nil, preferences: FakePreferences(), history: store)
+        model.setPrivate(true)
+        XCTAssertNil(model.editAddress("news.ex"))
+        XCTAssertTrue(model.historySuggestions.isEmpty)
+    }
+
     func testTheListNeverPassesEightRows() {
         let eight = (1...8).map(String.init)
         XCTAssertEqual(SearchSuggestions.fitting(eight, beside: 0).count, 8)

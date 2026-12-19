@@ -637,6 +637,13 @@ struct MiniBrowserView: View {
             }
             // The Duo cover keeps the status bar beside the page. With it hidden,
             // give the webpage and its bottom controls the full cover width.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if onCoverDisplay && !fullscreenShown {
+                    CoverClock()
+                        .foregroundStyle(Palette.ink(barScheme))
+                        .background(barBackground)
+                }
+            }
             .ignoresSafeArea(.container, edges: model.videoFullscreen ? .all : (onCoverDisplay ? [.horizontal, .bottom] : .bottom))
             .ignoresSafeArea(.keyboard)
             .presentationBackground(pages.active == nil ? Palette.background(scheme) : barBackground)
@@ -1803,10 +1810,14 @@ private extension MiniBrowserView {
         )
     }
 
-    private func submitAddress() {
+    private func submitAddress(_ completed: BrowserVisit?) {
         // Resolve first. Closing the field clears the "just submitted" latch,
         // and a text change in between must not start a suggest request.
-        model.submitAddress()
+        if let completed {
+            model.openVisit(completed)
+        } else {
+            model.submitAddress()
+        }
         endAddressEditing()
     }
 
@@ -2342,5 +2353,18 @@ private struct NewPageFlightFrame: ViewModifier, Animatable {
             .frame(width: max(0, rect.width), height: max(0, rect.height))
             .clipShape(RoundedRectangle(cornerRadius: max(0, corner), style: .continuous))
             .position(x: rect.midX, y: rect.midY)
+    }
+}
+
+/// Keep the clock visible when the bottom controls tuck away. Only the
+/// time label needs updating each minute, independent of the live page.
+private struct CoverClock: View {
+    var body: some View {
+        TimelineView(.everyMinute) { tick in
+            Text(tick.date, style: .time)
+                .font(.system(size: 14, weight: .semibold))
+                .monospacedDigit()
+                .frame(maxWidth: .infinity, minHeight: 24)
+        }
     }
 }

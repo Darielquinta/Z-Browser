@@ -509,7 +509,7 @@ final class MiniBrowserModel {
     var addressText: String = ""
     /// Suggestions for the text being typed. Empty hides the list.
     var suggestions: [String] = []
-    /// Pages from the history for the same text, above the suggestions.
+    /// History ranks ahead of remote suggestions, closest to the field.
     var historySuggestions: [BrowserVisit] = []
     /// What the panel draws, as one ordered array: the history matches first,
     /// then the engine's phrases the history does not already name. Worked out
@@ -1157,6 +1157,15 @@ final class MiniBrowserModel {
         history.record(currentURL, title: pageTitle)
     }
 
+    /// The selected suffix stays in UIKit. Only the typed prefix goes to the search engine.
+    @discardableResult
+    func editAddress(_ text: String) -> AddressCompletion? {
+        addressText = text
+        refreshSuggestions(isEditing: true)
+        guard let best = historySuggestions.first else { return nil }
+        return AddressCompletion(visit: best, prefix: text)
+    }
+
     /// Asks for suggestions when [isEditing] and the text is a search query.
     /// A URL, blank text, a custom engine, or a closed field sends nothing.
     func refreshSuggestions(isEditing: Bool) {
@@ -1169,7 +1178,7 @@ final class MiniBrowserModel {
         // flicker on every keystroke.
         cancelSuggestionRequest(keepingList: true)
         // Local, so it answers right away and also for a typed address.
-        let visits = history.suggestions(for: addressText, excluding: currentURL)
+        let visits = isPrivate ? [] : history.suggestions(for: addressText, excluding: currentURL)
         animateSuggestions { historySuggestions = visits }
         guard let url = SearchSuggestions.requestURL(for: addressText, engine: searchEngine.current) else {
             animateSuggestions { suggestions = [] }

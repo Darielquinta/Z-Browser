@@ -160,12 +160,14 @@ enum RaindropAPI {
         guard let id = ((object["item"] as? [String: Any])?["_id"] as? NSNumber)?.intValue else {
             throw RaindropError.server(200, "no bookmark in the answer")
         }
+        await RaindropSettings.shared.invalidateRecentLinks()
         return id
     }
 
     /// Moves a bookmark to Raindrop's Trash (it can be restored there).
     static func remove(_ id: Int) async throws {
         _ = try await request("raindrop/\(id)", method: "DELETE")
+        await RaindropSettings.shared.invalidateRecentLinks()
     }
 
     /// The ids of bookmarks already saved for `url`, if any.
@@ -224,6 +226,26 @@ final class RaindropSettings {
     private(set) var accountName: String? = UserDefaults.standard.string(forKey: "raindrop.accountName")
     private(set) var collections: [RaindropCollection] = []
 
+    private(set) var recentLinks: [URL] = []
+    private(set) var bookmarkRevision = 0
+    @ObservationIgnored private var refreshedAt: Date?
+
+    func invalidateRecentLinks() {
+        bookmarkRevision += 1
+        refreshedAt = nil
+        recentLinks = []
+    }
+
+    func refreshRecentLinks() async {
+        guard isConnected else { return }
+        if let refreshedAt, Date().timeIntervalSince(refreshedAt) < 60 { return }
+        let revision = bookmarkRevision
+        guard let items = try? await RaindropAPI.raindrops(in: RaindropCollection.all, page: 0),
+              !Task.isCancelled, revision == bookmarkRevision, isConnected else { return }
+        recentLinks = items.map(\.link)
+        refreshedAt = Date()
+    }
+
     /// Where ☁ saves: Unsorted unless chosen.
     var defaultCollectionID: Int = UserDefaults.standard.object(forKey: "raindrop.defaultCollection") as? Int ?? RaindropCollection.unsorted {
         didSet { UserDefaults.standard.set(defaultCollectionID, forKey: "raindrop.defaultCollection") }
@@ -247,12 +269,14 @@ final class RaindropSettings {
         accountName = name
         UserDefaults.standard.set(name, forKey: "raindrop.accountName")
         isConnected = true
+        invalidateRecentLinks()
         await refreshCollections()
     }
 
     func disconnect() {
         RaindropToken.delete()
         isConnected = false
+        invalidateRecentLinks()
         accountName = nil
         collections = []
         UserDefaults.standard.removeObject(forKey: "raindrop.accountName")

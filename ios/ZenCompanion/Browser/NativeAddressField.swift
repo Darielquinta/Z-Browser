@@ -8,14 +8,15 @@ import UIKit
 /// selection, the `.webSearch` keyboard, dictation and the normal edit menu.
 /// Re-drawing any of that in SwiftUI only approximates it.
 struct NativeAddressField: UIViewRepresentable {
-    @Binding var text: String
+    var text: String
+    var onEdit: (String) -> AddressCompletion?
     var placeholder: String
     var ink: UIColor
     var caret: UIColor
     /// Owned by the screen: when this flips, the field takes or gives up
     /// first responder, so the keyboard follows the chrome.
     var isFocused: Bool
-    var onSubmit: () -> Void
+    var onSubmit: (BrowserVisit?) -> Void
     var onFocusChange: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -59,9 +60,7 @@ struct NativeAddressField: UIViewRepresentable {
         apply(to: field)
         // Never fight the field's own text: writing while the user types would
         // move the caret to the end on every keystroke.
-        if field.text != text {
-            field.text = text
-        }
+        context.coordinator.syncText(in: field)
         if isFocused, !field.isFirstResponder {
             field.becomeFirstResponder()
         } else if !isFocused, field.isFirstResponder {
@@ -85,8 +84,35 @@ struct NativeAddressField: UIViewRepresentable {
             self.parent = parent
         }
 
+        private var completion: AddressCompletion?
+        private var typedPrefix = ""
+        private var insertingAtEnd = false
+
+        func syncText(in field: UITextField) {
+            guard field.markedTextRange == nil else { return }
+            if let completion, parent.text == typedPrefix, field.text == completion.text { return }
+            completion = nil
+            if field.text != parent.text { field.text = parent.text }
+        }
+
+        func textField(_ field: UITextField, shouldChangeCharactersIn range: NSRange,
+                       replacementString string: String) -> Bool {
+            insertingAtEnd = !string.isEmpty && NSMaxRange(range) == (field.text ?? "").utf16.count
+            return true
+        }
+
         @objc func editingChanged(_ field: UITextField) {
-            parent.text = field.text ?? ""
+            let mayComplete = insertingAtEnd
+            insertingAtEnd = false
+            completion = nil
+            typedPrefix = field.text ?? ""
+            let match = parent.onEdit(typedPrefix)
+            guard mayComplete, field.markedTextRange == nil, let match else { return }
+            completion = match
+            field.text = match.text
+            if let start = field.position(from: field.beginningOfDocument, offset: typedPrefix.utf16.count) {
+                field.selectedTextRange = field.textRange(from: start, to: field.endOfDocument)
+            }
         }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {
@@ -108,7 +134,7 @@ struct NativeAddressField: UIViewRepresentable {
         }
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-            parent.onSubmit()
+            parent.onSubmit(completion?.text == textField.text ? completion?.visit : nil)
             return false
         }
     }
